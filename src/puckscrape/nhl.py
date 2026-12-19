@@ -5,6 +5,7 @@ and api.nhle.com/stats (the stats.nhl.com reports).
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 
 import pandas as pd
@@ -234,13 +235,16 @@ STATS_PAGE = 100   # rows the stats API returns per request
 def _stats_report(entity: str, report: str, seasons, game_type: int) -> pd.DataFrame:
     frames = []
     for season in as_list(seasons):
-        exp = f"seasonId={nhl_season(season)} and gameTypeId={game_type}"
-        # a fixed sort, or pages overlap (repeating some rows, dropping others)
-        sort = "teamId" if entity == "team" else "playerId"
+        y = nhl_season(season)
+        # The stats API insists on this exact request: these parameters, in this order, the sort as JSON, and the
+        # filter's terms as game type, season end, season start. Anything else is a 400 "Unsupported request (...)".
+        exp = f"gameTypeId={game_type} and seasonId<={y} and seasonId>={y}"
+        prop = "teamId" if entity == "team" else "playerId"   # a fixed sort, or pages overlap
         rows, start = [], 0
         while True:   # the API caps every response at 100 rows whatever `limit` says (limit=-1 used to mean all)
-            data = _http.get_json(f"{STATS}/{entity}/{report}",
-                                  params={"limit": STATS_PAGE, "start": start, "sort": sort, "cayenneExp": exp})
+            data = _http.get_json(f"{STATS}/{entity}/{report}", params={
+                "isAggregate": "false", "isGame": "false", "sort": json.dumps([{"property": prop, "direction": "ASC"}], separators=(",", ":")),
+                "start": start, "limit": STATS_PAGE, "cayenneExp": exp})
             page = data.get("data", [])
             rows += page
             start += len(page)
