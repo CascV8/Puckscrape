@@ -304,6 +304,10 @@ def test_stats_report_pages_past_the_api_cap(monkeypatch):
 
     def fake(url, params=None, **kw):
         assert params.get("sort"), "unsorted pages overlap on the live API"
+        # the live API 400s on anything but this shape: required flags, compact JSON sort, terms in this order
+        assert list(params) == ["isAggregate", "isGame", "sort", "start", "limit", "cayenneExp"]
+        assert params["sort"] == '[{"property":"playerId","direction":"ASC"}]'
+        assert params["cayenneExp"] == "gameTypeId=2 and seasonId<=20262027 and seasonId>=20262027"
         s = params["start"]
         return {"data": rows[s:s + 100], "total": len(rows)}
 
