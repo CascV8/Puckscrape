@@ -313,3 +313,24 @@ def test_stats_report_pages_past_the_api_cap(monkeypatch):
 
     monkeypatch.setattr(nhl._http, "get_json", fake)
     assert len(nhl.skater_stats(2026, report="bios")) == 250
+
+
+def _toi_report(number, name, rows):
+    shifts = "".join(f'<tr class="oddColor">{"".join(f"<td>{c}</td>" for c in r)}</tr>' for r in rows)
+    return (f'<table><tr><td class="playerHeading + border" colspan="8">{number} {name}</td></tr>{shifts}'
+            '<tr><td>1</td><td>20</td><td>00:45</td><td>15:02</td><td>10:00</td><td>01:00</td></tr></table>').encode()
+
+
+def test_shifts_fall_back_to_the_html_reports(monkeypatch):
+    # The shift charts endpoint answers with no rows for whole blocks of finished games.
+    game = {"awayTeam": {"id": 1, "abbrev": "AAA"}, "homeTeam": {"id": 2, "abbrev": "HHH"},
+            "rosterSpots": [{"teamId": t, "playerId": p, "sweaterNumber": 9, "firstName": {"default": "A"},
+                             "lastName": {"default": n}} for t, p, n in ((1, 100, "Away"), (2, 200, "Home"))]}
+    reports = {"TV": _toi_report(9, "AWAY, A", [("1", "1", "0:10 / 19:50", "0:55 / 19:05", "00:45", "&nbsp;"),
+                                               ("2", "OT", "1:00 / 4:00", "1:30 / 3:30", "00:30", "G")]),
+               "TH": _toi_report(9, "HOME, A", [("1", "2", "0:00 / 20:00", "1:00 / 19:00", "01:00", "&nbsp;")])}
+    monkeypatch.setattr(nhl._http, "get_json", lambda url, **k: {"data": [], "total": 0} if "shiftcharts" in url else game)
+    monkeypatch.setattr(nhl._http, "get", lambda url, **k: type("R", (), {"content": reports[url.split("/")[-1][:2]]}))
+    df = nhl.shifts(2026020154)
+    assert list(zip(df.player_id, df.team_abbrev, df.period, df.start_seconds, df.end_seconds)) == [
+        (100, "AAA", 1, 10, 55), (200, "HHH", 2, 0, 60), (100, "AAA", 4, 60, 90)]
