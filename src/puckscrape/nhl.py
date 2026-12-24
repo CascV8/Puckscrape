@@ -7,8 +7,10 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import re
 
 import pandas as pd
+from bs4 import BeautifulSoup
 
 from . import _http
 from ._util import as_list, clock_to_seconds, localized, nhl_season, snake, snake_columns
@@ -17,6 +19,7 @@ log = logging.getLogger("puckscrape.nhl")
 
 WEB = "https://api-web.nhle.com/v1"
 STATS = "https://api.nhle.com/stats/rest/en"
+REPORTS = "https://www.nhl.com/scores/htmlreports"
 
 REGULAR, PLAYOFFS = 2, 3
 
@@ -137,13 +140,83 @@ def play_by_play(game_id: int) -> pd.DataFrame:
 
 
 def shifts(game_id: int) -> pd.DataFrame:
-    """Every player shift in a game, from the shift charts endpoint."""
+    """Every player shift in a game, from the shift charts endpoint, or from the official HTML
+    time-on-ice reports (:func:`shifts_html`) when the endpoint has none: it answers with zero
+    rows for whole blocks of finished games. Empty if neither has the game."""
     data = _http.get_json(f"{STATS}/shiftcharts", params={"cayenneExp": f"gameId={game_id}"})
     df = pd.DataFrame(data.get("data", []))
+    if not df.empty:
+        df = df[df["typeCode"] == 517]  # 505 rows are goal markers, not shifts
     if df.empty:
-        return df
-    df = df[df["typeCode"] == 517]  # 505 rows are goal markers, not shifts
+        return shifts_html(game_id)
     df = snake_columns(df).drop(columns=["hex_value", "event_description", "event_details", "type_code", "detail_code"], errors="ignore")
+    df["player"] = df["first_name"] + " " + df["last_name"]
+    df["start_seconds"] = clock_to_seconds(df["start_time"])
+    df["end_seconds"] = clock_to_seconds(df["end_time"])
+    df["duration_seconds"] = clock_to_seconds(df["duration"])
+    return df.sort_values(["period", "start_seconds", "team_abbrev"]).reset_index(drop=True)
+
+
+def _report_period(text: str) -> int | None:
+    """The period column of an HTML report: 1-3, "OT" (4), "2OT" (5); None if it isn't one."""
+    if text.isdigit():
+        return int(text)
+    m = re.fullmatch(r"(\d*)OT", text)
+    return 3 + int(m[1] or 1) if m else None
+
+
+def _parse_toi_report(html) -> list[dict]:
+    """Shifts in one team's time-on-ice report (TH/TV), by sweater number."""
+    rows, number = [], None
+    for tr in BeautifulSoup(html, "html.parser").find_all("tr"):
+        cells = tr.find_all("td", recursive=False)
+        if len(cells) == 1 and "playerHeading" in (cells[0].get("class") or []):
+            m = re.match(r"\s*(\d+)\s", cells[0].get_text())
+            number = int(m[1]) if m else None
+            continue
+        if len(cells) != 6 or number is None:
+            continue
+        text = [c.get_text(strip=True) for c in cells]
+        period = _report_period(text[1])
+        # Shift #, period, start "elapsed / game clock", end, duration, event. Each player's
+        # by-period summary has six cells too, but no " / " clocks.
+        if not text[0].isdigit() or period is None or "/" not in text[2] or "/" not in text[3]:
+            continue
+        rows.append({"sweater_number": number, "shift_number": int(text[0]), "period": period,
+                     "start_time": text[2].split("/")[0].strip(), "end_time": text[3].split("/")[0].strip(),
+                     "duration": text[4]})
+    return rows
+
+
+def shifts_html(game_id: int) -> pd.DataFrame:
+    """Every player shift in a game, from the NHL's official HTML time-on-ice reports, with the
+    main columns of :func:`shifts`. Empty if the reports aren't posted."""
+    year, number = int(str(game_id)[:4]), str(game_id)[4:]
+    game = _http.get_json(f"{WEB}/gamecenter/{game_id}/play-by-play")
+    frames = []
+    for side, code in (("awayTeam", "TV"), ("homeTeam", "TH")):
+        try:
+            html = _http.get(f"{REPORTS}/{year}{year + 1}/{code}{number}.HTM").content
+        except _http.requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 404:
+                return pd.DataFrame()   # not posted: one team's shifts alone would mislead
+            raise
+        df = pd.DataFrame(_parse_toi_report(html))
+        if df.empty:
+            return df
+        team = game[side]
+        roster = {r["sweaterNumber"]: r for r in game.get("rosterSpots", []) if r["teamId"] == team["id"]}
+        unknown = sorted(set(df["sweater_number"]) - set(roster))
+        if unknown:
+            raise ValueError(f"game {game_id}: no {team['abbrev']} roster spot for sweater {unknown}")
+        spot = df["sweater_number"].map(roster)
+        df["player_id"] = [r["playerId"] for r in spot]
+        df["first_name"] = [localized(r["firstName"]) for r in spot]
+        df["last_name"] = [localized(r["lastName"]) for r in spot]
+        df["team_id"], df["team_abbrev"] = team["id"], team["abbrev"]
+        frames.append(df)
+    df = pd.concat(frames, ignore_index=True)
+    df.insert(0, "game_id", game_id)
     df["player"] = df["first_name"] + " " + df["last_name"]
     df["start_seconds"] = clock_to_seconds(df["start_time"])
     df["end_seconds"] = clock_to_seconds(df["end_time"])
